@@ -5,7 +5,8 @@ import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { Card, ContentCard } from '@/components/ui/Card';
 import { useAuth } from '@/context/AuthContext';
-import { supabase } from '@/lib/supabase';
+import { hasActiveSession, supabase } from '@/lib/supabase';
+import SurveyErrorBanner, { SURVEYS_LOAD_ERROR } from '@/components/surveys/SurveyErrorBanner';
 
 type QuestionType = 'short_text' | 'long_text' | 'multiple_choice' | 'yes_no' | 'rating';
 
@@ -65,9 +66,20 @@ export default function CounselorSurveyResultsPage() {
   const [eligibleCount, setEligibleCount] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
+  const [loadError, setLoadError] = useState('');
 
   const loadData = useCallback(async () => {
     if (!user?.schoolId || !surveyId) return;
+
+    setIsLoading(true);
+    setNotFound(false);
+    setLoadError('');
+
+    if (!(await hasActiveSession())) {
+      setLoadError(SURVEYS_LOAD_ERROR);
+      setIsLoading(false);
+      return;
+    }
 
     const { data: surveyRow, error: surveyError } = await supabase
       .from('surveys')
@@ -76,7 +88,9 @@ export default function CounselorSurveyResultsPage() {
       .single();
 
     if (surveyError || !surveyRow) {
-      setNotFound(true);
+      // PGRST116 = the query worked but matched no row; anything else is a failed load.
+      if (surveyError?.code === 'PGRST116') setNotFound(true);
+      else setLoadError(SURVEYS_LOAD_ERROR);
       setIsLoading(false);
       return;
     }
@@ -92,9 +106,12 @@ export default function CounselorSurveyResultsPage() {
       status: surveyRow.status,
       createdAt: formatDate(surveyRow.created_at),
     };
-    setSurvey(mappedSurvey);
 
-    const [{ data: responseRows }, { data: receiptRows }, { data: profileRows }] = await Promise.all([
+    const [
+      { data: responseRows, error: responsesError },
+      { data: receiptRows, error: receiptsError },
+      { data: profileRows, error: profilesError },
+    ] = await Promise.all([
       supabase
         .from('survey_responses')
         .select('id,respondent_id,respondent_role,answers,submitted_at')
@@ -110,6 +127,13 @@ export default function CounselorSurveyResultsPage() {
         .in('role', mappedSurvey.targetRoles as ('student' | 'counselor' | 'teacher' | 'parent')[]),
     ]);
 
+    if (responsesError || receiptsError || profilesError) {
+      setLoadError(SURVEYS_LOAD_ERROR);
+      setIsLoading(false);
+      return;
+    }
+
+    setSurvey(mappedSurvey);
     setResponses(
       (responseRows || []).map((row) => ({
         id: row.id,
@@ -160,6 +184,17 @@ export default function CounselorSurveyResultsPage() {
     return (
       <div className="flex items-center justify-center py-24">
         <div className="w-8 h-8 border-4 border-primary border-t-transparent rounded-full animate-spin" />
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="space-y-4">
+        <Link href="/counselor/surveys" className="text-sm text-primary font-medium hover:underline">
+          ← Back to Surveys
+        </Link>
+        <SurveyErrorBanner message={loadError} onRetry={() => void loadData()} />
       </div>
     );
   }

@@ -24,3 +24,17 @@ export const supabase = createClient<Database>(
     },
   }
 );
+
+/**
+ * AuthContext can keep showing a cached user after the Supabase session is gone. Queries then
+ * run as anonymous and RLS returns empty lists with no error, so check this before treating
+ * an empty result as real data.
+ */
+export async function hasActiveSession(): Promise<boolean> {
+  try {
+    const { data, error } = await supabase.auth.getSession();
+    return !error && Boolean(data.session);
+  } catch {
+    return false;
+  }
+}

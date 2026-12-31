@@ -1,14 +1,16 @@
 'use client';
 
-import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import { Card, ContentCard } from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
 import Input, { Textarea, Select } from '@/components/ui/Input';
 import { useAuth } from '@/context/AuthContext';
-import { supabase } from '@/lib/supabase';
+import { hasActiveSession, supabase } from '@/lib/supabase';
 import type { Json } from '@/lib/database.types';
 import { makeUserCacheKey, readCachedData, writeCachedData } from '@/lib/client-cache';
+import { startVisibilityAwarePolling } from '@/lib/polling';
+import SurveyErrorBanner, { SURVEYS_LOAD_ERROR } from '@/components/surveys/SurveyErrorBanner';
 
 type QuestionType = 'short_text' | 'long_text' | 'multiple_choice' | 'yes_no' | 'rating';
 
@@ -38,6 +40,7 @@ interface CounselorSurveysCachePayload {
 }
 
 const SURVEYS_CACHE_TTL_MS = 2 * 60 * 1000;
+const SURVEYS_POLL_INTERVAL_MS = 20000;
 const ROLE_OPTIONS = ['student', 'parent', 'teacher'] as const;
 const GRADE_OPTIONS = ['9', '10', '11'];
 const QUESTION_TYPE_LABELS: Record<QuestionType, string> = {
@@ -111,6 +114,11 @@ export default function CounselorSurveysPage() {
   const [hasWarmCache, setHasWarmCache] = useState(false);
   const [isCacheHydrated, setIsCacheHydrated] = useState(false);
   const [hasLoadedFromServer, setHasLoadedFromServer] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  // Bumped by each load and each local change, so an older in-flight load can't overwrite newer state.
+  const loadIdRef = useRef(0);
 
   const [newTitle, setNewTitle] = useState('');
   const [newDescription, setNewDescription] = useState('');
@@ -127,6 +135,7 @@ export default function CounselorSurveysPage() {
   useLayoutEffect(() => {
     setIsCacheHydrated(false);
     setHasLoadedFromServer(false);
+    setLoadError('');
 
     if (!cacheKey) {
       setSurveys([]);
@@ -157,33 +166,51 @@ export default function CounselorSurveysPage() {
   const loadSurveys = useCallback(async () => {
     if (!user?.schoolId) return;
 
+    const loadId = ++loadIdRef.current;
+    const isCurrent = () => loadIdRef.current === loadId;
+
+    if (!(await hasActiveSession())) {
+      if (isCurrent()) setLoadError(SURVEYS_LOAD_ERROR);
+      return;
+    }
+
     const { data, error } = await supabase
       .from('surveys')
       .select('*')
       .eq('school_id', user.schoolId)
       .order('created_at', { ascending: false });
 
-    if (error || !data) return;
+    if (error || !data) {
+      if (isCurrent()) setLoadError(SURVEYS_LOAD_ERROR);
+      return;
+    }
 
     const surveyIds = data.map((row) => row.id);
     const responseCounts = new Map<number, number>();
     if (surveyIds.length > 0) {
-      const { data: responseRows } = await supabase
+      const { data: responseRows, error: responsesError } = await supabase
         .from('survey_responses')
         .select('survey_id')
         .in('survey_id', surveyIds);
+      if (responsesError) {
+        if (isCurrent()) setLoadError(SURVEYS_LOAD_ERROR);
+        return;
+      }
       (responseRows || []).forEach((row) => {
         responseCounts.set(row.survey_id, (responseCounts.get(row.survey_id) || 0) + 1);
       });
     }
 
+    if (!isCurrent()) return;
     setSurveys(data.map((row) => mapSurvey(row, responseCounts.get(row.id) || 0)));
+    setLoadError('');
     setHasLoadedFromServer(true);
   }, [user?.schoolId]);
 
   useEffect(() => {
     if (!isCacheHydrated) return;
     void loadSurveys();
+    return startVisibilityAwarePolling(() => loadSurveys(), SURVEYS_POLL_INTERVAL_MS);
   }, [isCacheHydrated, loadSurveys]);
 
   const resetForm = () => {
@@ -194,6 +221,7 @@ export default function CounselorSurveysPage() {
     setNewTargetGrades([]);
     setNewQuestions([newQuestion()]);
     setFormErrors({});
+    setActionError('');
     setShowNewSurvey(false);
   };
 
@@ -256,7 +284,10 @@ export default function CounselorSurveysPage() {
   };
 
   const handleSubmit = async (status: 'published' | 'draft') => {
-    if (!validateForm() || !user) return;
+    if (isSubmitting || !validateForm() || !user) return;
+
+    setActionError('');
+    setIsSubmitting(true);
 
     const cleanedQuestions = newQuestions
       .filter((q) => q.text.trim())
@@ -282,8 +313,14 @@ export default function CounselorSurveysPage() {
       .select('*')
       .single();
 
-    if (error || !data) return;
+    setIsSubmitting(false);
 
+    if (error || !data) {
+      setActionError("Couldn't save the survey. Your questions are still in the form, so please try again.");
+      return;
+    }
+
+    loadIdRef.current += 1;
     setSurveys((prev) => [mapSurvey(data, 0), ...prev]);
     resetForm();
     setSuccessMessage(status === 'published' ? 'Survey published!' : 'Draft saved!');
@@ -291,20 +328,38 @@ export default function CounselorSurveysPage() {
   };
 
   const handlePublish = async (id: number) => {
-    const { error } = await supabase.from('surveys').update({ status: 'published' }).eq('id', id);
-    if (error) return;
+    setActionError('');
+    // RLS can match zero rows without an error, so confirm a row actually changed.
+    const { data, error } = await supabase.from('surveys').update({ status: 'published' }).eq('id', id).select('id');
+    if (error || !data?.length) {
+      setActionError("Couldn't publish the survey. Please try again.");
+      return;
+    }
+    loadIdRef.current += 1;
     setSurveys((prev) => prev.map((s) => (s.id === id ? { ...s, status: 'published' } : s)));
   };
 
   const handleClose = async (id: number) => {
-    const { error } = await supabase.from('surveys').update({ status: 'closed' }).eq('id', id);
-    if (error) return;
+    setActionError('');
+    // RLS can match zero rows without an error, so confirm a row actually changed.
+    const { data, error } = await supabase.from('surveys').update({ status: 'closed' }).eq('id', id).select('id');
+    if (error || !data?.length) {
+      setActionError("Couldn't close the survey. Please try again.");
+      return;
+    }
+    loadIdRef.current += 1;
     setSurveys((prev) => prev.map((s) => (s.id === id ? { ...s, status: 'closed' } : s)));
   };
 
   const handleDelete = async (id: number) => {
-    const { error } = await supabase.from('surveys').delete().eq('id', id);
-    if (error) return;
+    setActionError('');
+    // RLS can match zero rows without an error, so confirm a row actually changed.
+    const { data, error } = await supabase.from('surveys').delete().eq('id', id).select('id');
+    if (error || !data?.length) {
+      setActionError("Couldn't delete the survey. Please try again.");
+      return;
+    }
+    loadIdRef.current += 1;
     setSurveys((prev) => prev.filter((s) => s.id !== id));
   };
 
@@ -346,6 +401,9 @@ export default function CounselorSurveysPage() {
           <p className="text-sm text-success font-medium">{successMessage}</p>
         </div>
       )}
+
+      {loadError && <SurveyErrorBanner message={loadError} onRetry={() => void loadSurveys()} />}
+      {actionError && !showNewSurvey && <SurveyErrorBanner message={actionError} />}
 
       {showNewSurvey && (
         <ContentCard title="Create New Survey">
@@ -521,14 +579,16 @@ export default function CounselorSurveysPage() {
               </Button>
             </div>
 
+            {actionError && <SurveyErrorBanner message={actionError} />}
+
             <div className="flex justify-end gap-3 pt-2">
               <Button variant="outline" type="button" onClick={resetForm}>
                 Cancel
               </Button>
-              <Button variant="outline" type="button" onClick={() => handleSubmit('draft')}>
+              <Button variant="outline" type="button" disabled={isSubmitting} onClick={() => handleSubmit('draft')}>
                 Save as Draft
               </Button>
-              <Button type="button" onClick={() => handleSubmit('published')}>
+              <Button type="button" isLoading={isSubmitting} onClick={() => handleSubmit('published')}>
                 Publish
               </Button>
             </div>
@@ -618,6 +678,12 @@ export default function CounselorSurveysPage() {
             </Card>
           ))}
         </div>
+      ) : !hasLoadedFromServer && surveys.length === 0 ? (
+        !loadError && (
+        <div className="flex items-center justify-center py-12">
+          <div className="w-8 h-8 border-4 border-primary border-t-transparent rounded-full animate-spin" />
+        </div>
+        )
       ) : (
         <div className="text-center py-12 bg-card rounded-xl border border-border">
           <svg className="w-12 h-12 mx-auto text-muted-foreground mb-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">

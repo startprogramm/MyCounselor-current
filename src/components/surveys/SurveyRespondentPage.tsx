@@ -1,13 +1,15 @@
 'use client';
 
-import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
 import { Card } from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
 import Input, { Textarea } from '@/components/ui/Input';
 import { useAuth } from '@/context/AuthContext';
-import { supabase } from '@/lib/supabase';
+import { hasActiveSession, supabase } from '@/lib/supabase';
 import type { Json } from '@/lib/database.types';
 import { makeUserCacheKey, readCachedData, writeCachedData } from '@/lib/client-cache';
+import { startVisibilityAwarePolling } from '@/lib/polling';
+import SurveyErrorBanner, { SURVEYS_LOAD_ERROR } from '@/components/surveys/SurveyErrorBanner';
 
 type QuestionType = 'short_text' | 'long_text' | 'multiple_choice' | 'yes_no' | 'rating';
 type Role = 'student' | 'parent' | 'teacher';
@@ -35,6 +37,7 @@ interface SurveysCachePayload {
 }
 
 const CACHE_TTL_MS = 2 * 60 * 1000;
+const SURVEYS_POLL_INTERVAL_MS = 20000;
 
 function formatDate(value: string) {
   return new Date(value).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
@@ -51,6 +54,11 @@ export default function SurveyRespondentPage({ role }: { role: Role }) {
   const [hasWarmCache, setHasWarmCache] = useState(false);
   const [isCacheHydrated, setIsCacheHydrated] = useState(false);
   const [hasLoadedFromServer, setHasLoadedFromServer] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [submitError, setSubmitError] = useState('');
+  const loadIdRef = useRef(0);
+  // Answered in this visit. Kept so a refresh can't reopen a survey whose receipt failed to save.
+  const submittedIdsRef = useRef<Set<number>>(new Set());
 
   const cacheKey = useMemo(
     () => (user?.id ? makeUserCacheKey(`${role}-surveys`, user.id, user.schoolId) : null),
@@ -60,6 +68,8 @@ export default function SurveyRespondentPage({ role }: { role: Role }) {
   useLayoutEffect(() => {
     setIsCacheHydrated(false);
     setHasLoadedFromServer(false);
+    setLoadError('');
+    submittedIdsRef.current = new Set();
 
     if (!cacheKey) {
       setSurveys([]);
@@ -95,7 +105,15 @@ export default function SurveyRespondentPage({ role }: { role: Role }) {
   const loadSurveys = useCallback(async () => {
     if (!user?.schoolId || !user?.id) return;
 
-    const [{ data: surveyRows }, { data: receiptRows }] = await Promise.all([
+    const loadId = ++loadIdRef.current;
+    const isCurrent = () => loadIdRef.current === loadId;
+
+    if (!(await hasActiveSession())) {
+      if (isCurrent()) setLoadError(SURVEYS_LOAD_ERROR);
+      return;
+    }
+
+    const [{ data: surveyRows, error: surveysError }, { data: receiptRows, error: receiptsError }] = await Promise.all([
       supabase
         .from('surveys')
         .select('*')
@@ -105,31 +123,38 @@ export default function SurveyRespondentPage({ role }: { role: Role }) {
       supabase.from('survey_receipts').select('survey_id').eq('respondent_id', user.id),
     ]);
 
-    if (surveyRows) {
-      setSurveys(
-        surveyRows.map((row) => ({
-          id: row.id,
-          title: row.title,
-          description: row.description,
-          questions: Array.isArray(row.questions) ? (row.questions as unknown as SurveyQuestion[]) : [],
-          anonymous: row.anonymous,
-          createdAt: formatDate(row.created_at),
-        }))
-      );
+    if (!isCurrent()) return;
+    if (surveysError || receiptsError || !surveyRows || !receiptRows) {
+      setLoadError(SURVEYS_LOAD_ERROR);
+      return;
     }
-    setRespondedIds(new Set((receiptRows || []).map((row) => row.survey_id)));
+
+    setSurveys(
+      surveyRows.map((row) => ({
+        id: row.id,
+        title: row.title,
+        description: row.description,
+        questions: Array.isArray(row.questions) ? (row.questions as unknown as SurveyQuestion[]) : [],
+        anonymous: row.anonymous,
+        createdAt: formatDate(row.created_at),
+      }))
+    );
+    setRespondedIds(new Set([...receiptRows.map((row) => row.survey_id), ...submittedIdsRef.current]));
+    setLoadError('');
     setHasLoadedFromServer(true);
   }, [user?.schoolId, user?.id]);
 
   useEffect(() => {
     if (!isCacheHydrated) return;
     void loadSurveys();
+    return startVisibilityAwarePolling(() => loadSurveys(), SURVEYS_POLL_INTERVAL_MS);
   }, [isCacheHydrated, loadSurveys]);
 
   const openSurvey = (survey: Survey) => {
     setExpandedId(survey.id);
     setAnswers({});
     setFormErrors({});
+    setSubmitError('');
   };
 
   const handleSubmit = async (survey: Survey) => {
@@ -147,6 +172,7 @@ export default function SurveyRespondentPage({ role }: { role: Role }) {
       return;
     }
 
+    setSubmitError('');
     setSubmittingId(survey.id);
 
     const relevantAnswers: Record<string, string | number> = {};
@@ -164,12 +190,15 @@ export default function SurveyRespondentPage({ role }: { role: Role }) {
     });
 
     if (responseError) {
+      setSubmitError("Couldn't submit your answers. They are still here, so please try again.");
       setSubmittingId(null);
       return;
     }
 
     await supabase.from('survey_receipts').insert({ survey_id: survey.id, respondent_id: user.id });
 
+    loadIdRef.current += 1;
+    submittedIdsRef.current.add(survey.id);
     setRespondedIds((prev) => new Set(prev).add(survey.id));
     setExpandedId(null);
     setAnswers({});
@@ -186,7 +215,15 @@ export default function SurveyRespondentPage({ role }: { role: Role }) {
         <p className="text-muted-foreground mt-1">Questionnaires from your school&apos;s counselor</p>
       </div>
 
-      {pendingSurveys.length === 0 && completedSurveys.length === 0 ? (
+      {loadError && <SurveyErrorBanner message={loadError} onRetry={() => void loadSurveys()} />}
+
+      {surveys.length === 0 && !hasLoadedFromServer ? (
+        !loadError && (
+        <div className="flex items-center justify-center py-12">
+          <div className="w-8 h-8 border-4 border-primary border-t-transparent rounded-full animate-spin" />
+        </div>
+        )
+      ) : surveys.length === 0 ? (
         <Card className="p-8 text-center">
           <svg className="w-12 h-12 mx-auto text-muted-foreground mb-3 opacity-50" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
@@ -305,6 +342,8 @@ export default function SurveyRespondentPage({ role }: { role: Role }) {
                           )}
                         </div>
                       ))}
+
+                      {submitError && <SurveyErrorBanner message={submitError} />}
 
                       <div className="flex justify-end gap-3 pt-2">
                         <Button variant="outline" size="sm" onClick={() => setExpandedId(null)}>
